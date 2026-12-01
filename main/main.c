@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 #include "driver/rmt_tx.h"
 #include "driver/rmt_encoder.h"
 #include "hal/rmt_types.h"
@@ -18,13 +19,27 @@
 #include "oled.h"
 
 #if CONFIG_FREERTOS_HZ < 1000
-#error "Set CONFIG_FREERTOS_HZ=1000 (menuconfig > Component config > FreeRTOS > Kernel > configTICK_RATE_HZ)"
+#error "Atur CONFIG_FREERTOS_HZ=1000 melalui menuconfig"
 #endif
 
 static const char *TAG = "MAINCTRL";
 
-#define PEDAL_LEFT_PIN     20
-#define PEDAL_RIGHT_PIN    21
+#define PIN_PPM_OUT        GPIO_NUM_2
+#define PPM_RESOLUTION_HZ  1000000
+#define PPM_FRAME_US       22500
+#define PPM_PULSE_US       300
+#define PPM_PULSE_LEVEL    1
+#define PPM_IDLE_LEVEL     0
+#define PPM_CH_NUM         8
+#define PPM_BENCH_ONLY     0
+#define PPM_LOG_MS         5000U
+
+static volatile uint16_t PPM_S_Drone = 1000;
+static volatile uint16_t PPM_S_Cam = 1000;
+static bool s_ppm_only;
+
+#define PEDAL_LEFT_PIN     21
+#define PEDAL_RIGHT_PIN    20
 #define PEDAL_ACTIVE_LEVEL LOW
 
 #define PIN_LORA_MOSI      6
@@ -37,35 +52,30 @@ static const char *TAG = "MAINCTRL";
 #define OLED_SDA_PIN       0
 #define OLED_SCL_PIN       1
 
-#define PIN_PPM_OUT        GPIO_NUM_2
-#define PPM_RESOLUTION_HZ  1000000         
-#define PPM_FRAME_US       22500
-#define PPM_PULSE_US       300
-#define PPM_PULSE_LEVEL    1             
-#define PPM_IDLE_LEVEL     0
-#define PPM_CH_NUM         8
-
-uint16_t PPM_S_Drone     = 1000;
-uint16_t PPM_S_Cam       = 1000;
-
 #define BUZZER_PIN         8
 #define BUZZER_ACTIVE_LEVEL HIGH
 #define BUZZER_BEEP_MS     55
 #define BUZZER_GAP_MS      90
 
 #define LORA_FREQ_HZ       433000000
+#define LORA_TX_POWER_MW 9.0f
 
 #define PEDAL_POLL_MS      5
 #define PEDAL_DEBOUNCE_N   3
 #define PEDAL_CHORD_MS     300
 #define PEDAL_TAP_GAP_MS   400
+#define PEDAL_LOG_REJECTED 0
 
 #define CMD_BURST_CYCLES   3
-#define CMD_ZERO_CYCLES    1
+#define CMD_ZERO_CYCLES    4
 
 #define RING_WAIT_HOPS     4
 #define RING_MARGIN_HOPS   2
-#define LINK_LOST_STREAK   10
+#define LINK_LOST_AFTER_MS      1500U
+#define LINK_RECOVERY_WINDOW_MS 1000U
+#define LINK_RECOVERY_FRAMES    3U
+#define MAIN_STATUS_LOG_MS 5000
+#define MAIN_TX_ERROR_LOG_MS 10000
 
 #define PKT_LEN 3
 _Static_assert(PKT_LEN == 3, "paket harus 3 byte");
@@ -118,14 +128,52 @@ typedef struct {
     uint8_t  last_cmd;
     uint32_t cycle_us;
     uint32_t timeouts;
-    uint32_t streak;
+    uint32_t last_drone_rx_ms;
+    uint32_t link_recovery_started_ms;
+    uint8_t  link_recovery_frames;
+    uint32_t tx_ok;
+    bool     pantry_seen;
+    bool     drone_seen;
     bool     link_ok;
 } ring_state_t;
 
-static ring_state_t s_st = { .link_ok = false };
+static ring_state_t s_st = { .link_ok = false, .drone = 1 };
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
+static void link_note_reply_locked(uint32_t now_ms)
+{
+    s_st.last_drone_rx_ms = now_ms;
+    if (s_st.link_ok) return;
+
+    if (s_st.link_recovery_frames == 0 ||
+        (uint32_t)(now_ms - s_st.link_recovery_started_ms) > LINK_RECOVERY_WINDOW_MS) {
+        s_st.link_recovery_started_ms = now_ms;
+        s_st.link_recovery_frames = 1;
+    } else if (s_st.link_recovery_frames < LINK_RECOVERY_FRAMES) {
+        s_st.link_recovery_frames++;
+    }
+
+    if (s_st.link_recovery_frames >= LINK_RECOVERY_FRAMES) {
+        s_st.link_ok = true;
+        s_st.link_recovery_frames = 0;
+    }
+}
+
+static void link_refresh_locked(uint32_t now_ms)
+{
+    if (s_st.drone_seen &&
+        (uint32_t)(now_ms - s_st.last_drone_rx_ms) >= LINK_LOST_AFTER_MS) {
+        s_st.link_ok = false;
+        s_st.link_recovery_frames = 0;
+    }
+}
+
+typedef struct { uint8_t cmd, target; uint32_t epoch; } command_item_t;
+static uint8_t s_active_id = 1;
+static uint32_t s_selection_epoch;
 static QueueHandle_t s_cmd_q;
+static QueueHandle_t s_switch_q;
+static TaskHandle_t s_ring_task;
 static QueueHandle_t s_buzzer_q;
 
 typedef enum {
@@ -181,21 +229,21 @@ static void buzzer_task(void *arg)
 static void gesture_emit(uint8_t mask, uint8_t n);
 
 typedef struct {
-    bool     down[2];
-    uint8_t  cnt[2];
-    bool     press_active;
-    bool     press_invalid;
-    uint8_t  press_mask;
-    uint32_t press_started_ms;
-    uint8_t  seq_mask;
-    uint8_t  seq_n;
-    uint32_t seq_released_ms;
+    bool down[2];
+    uint8_t cnt[2];
+    bool collecting;
+    bool fully_released;
+    bool invalid;
+    uint8_t taps[2];
+    uint8_t raw_seen_mask;
+    uint32_t pressed_ms[2][2];
+    uint32_t last_release_ms;
 } gesture_t;
 
 static void gesture_emit(uint8_t mask, uint8_t n)
 {
     uint8_t cmd = CMD_NONE;
-    if      (mask == 0x02 && n == 1) cmd = CMD_MAIN1;
+    if (mask == 0x02 && n == 1) cmd = CMD_MAIN1;
     else if (mask == 0x01 && n == 1) cmd = CMD_MAIN2;
     else if (mask == 0x02 && n == 2) cmd = CMD_OPT1;
     else if (mask == 0x01 && n == 2) cmd = CMD_OPT2;
@@ -204,53 +252,100 @@ static void gesture_emit(uint8_t mask, uint8_t n)
 
     if (cmd == CMD_NONE) return;
 
-    if (xQueueSend(s_cmd_q, &cmd, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "Antrean perintah penuh, CMD 0x%02X tidak tersimpan", (unsigned)cmd);
-        return;
+    bool switching = cmd == CMD_SW_CAM || cmd == CMD_SW_DRONE;
+    if (s_ppm_only && !switching) return;
+    portENTER_CRITICAL(&s_mux);
+    if (cmd == CMD_SW_CAM) {
+        PPM_S_Cam = PPM_S_Cam == 1000 ? 1503 : PPM_S_Cam == 1503 ? 2000 : 1000;
     }
-
-    if (cmd == CMD_SW_CAM) PPM_S_Cam = (PPM_S_Cam == 2000) ? 1000 : 2000;
-    if (cmd == CMD_SW_DRONE)   PPM_S_Drone   = (PPM_S_Drone   == 1000) ? 1500 : (PPM_S_Drone == 1500) ? 2000 : 1000;
+    if (cmd == CMD_SW_DRONE) {
+        PPM_S_Drone = PPM_S_Drone == 1000 ? 1500 : PPM_S_Drone == 1500 ? 2000 : 1000;
+        s_active_id = PPM_S_Drone == 1000 ? 1 : PPM_S_Drone == 1500 ? 2 : 3;
+        s_selection_epoch++;
+        s_st.link_ok = false;
+        s_st.drone_seen = false;
+        s_st.pantry_seen = false;
+        s_st.link_recovery_frames = 0;
+        s_st.payload = 0;
+        s_st.drone = s_active_id;
+    }
+    command_item_t item = { cmd, s_active_id, s_selection_epoch };
+    s_st.last_cmd = cmd;
+    portEXIT_CRITICAL(&s_mux);
+    if (cmd == CMD_SW_DRONE) xQueueReset(s_cmd_q);
+    if (!s_ppm_only && xQueueSend(switching ? s_switch_q : s_cmd_q, &item, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Antrean LoRa penuh: %s tidak terkirim; PPM tidak menunggu LoRa", cmd_name(cmd));
+        if (!switching) return;
+    }
 
     buzzer_event_t bunyi = BUZZER_EVENT_CMD;
     if (cmd == CMD_SW_DRONE) bunyi = BUZZER_EVENT_SWITCH_DRONE;
     else if (cmd == CMD_SW_CAM) bunyi = BUZZER_EVENT_SWITCH_CAM;
     (void)xQueueSend(s_buzzer_q, &bunyi, 0);
+    if (cmd == CMD_SW_CAM || cmd == CMD_SW_DRONE) {
+        ESP_LOGI(TAG, "PPM: drone=%u us, kamera=%u us",
+                 (unsigned)PPM_S_Drone, (unsigned)PPM_S_Cam);
+    }
 }
 
-static void gesture_finish_tap(gesture_t *g, uint32_t now)
+static void gesture_finish(gesture_t *g)
 {
-    const uint8_t mask = g->press_mask;
-    const uint32_t started_ms = g->press_started_ms;
-    const bool valid = !g->press_invalid;
+    uint8_t left = g->taps[0];
+    uint8_t right = g->taps[1];
+    uint8_t mask = 0;
+    uint8_t count = 0;
 
-    g->press_active = false;
-    g->press_invalid = false;
-    g->press_mask = 0;
-
-    if (!valid) {
-        return;
-    }
-
-    if (g->seq_n) {
-        const bool in_gap = (uint32_t)(started_ms - g->seq_released_ms) <= PEDAL_TAP_GAP_MS;
-        if (in_gap && g->seq_mask == mask) {
-            gesture_emit(mask, 2);
-            g->seq_n = 0;
-            return;
+    if (!g->invalid && left != 0 && right == 0 && g->raw_seen_mask == 0x01) {
+        mask = 0x01;
+        count = left;
+    } else if (!g->invalid && left == 0 && right != 0 && g->raw_seen_mask == 0x02) {
+        mask = 0x02;
+        count = right;
+    } else if (!g->invalid && left == right && left != 0) {
+        bool paired = true;
+        for (uint8_t i = 0; i < left; i++) {
+            int32_t delta = (int32_t)(g->pressed_ms[0][i] - g->pressed_ms[1][i]);
+            if (delta < -(int32_t)PEDAL_CHORD_MS || delta > (int32_t)PEDAL_CHORD_MS) {
+                paired = false;
+                break;
+            }
         }
-        
-        gesture_emit(g->seq_mask, 1);
-        g->seq_n = 0;
+        if (paired) {
+            mask = 0x03;
+            count = left;
+        }
     }
 
-    g->seq_mask = mask;
-    g->seq_n = 1;
-    g->seq_released_ms = now;
+    if (mask != 0) {
+        gesture_emit(mask, count);
+    } else {
+#if PEDAL_LOG_REJECTED
+        ESP_LOGW(TAG, "Gesture diabaikan: kiri=%u kanan=%u raw=0x%02X",
+                 (unsigned)left, (unsigned)right, (unsigned)g->raw_seen_mask);
+#endif
+    }
+
+    g->collecting = false;
+    g->fully_released = false;
+    g->invalid = false;
+    g->taps[0] = 0;
+    g->taps[1] = 0;
+    g->raw_seen_mask = 0;
 }
 
 static void gesture_step(gesture_t *g, uint32_t now, const bool raw[2])
 {
+    if (g->collecting && g->fully_released &&
+        (uint32_t)(now - g->last_release_ms) >= PEDAL_TAP_GAP_MS) {
+        gesture_finish(g);
+    }
+
+    if (g->collecting) {
+        for (int i = 0; i < 2; i++) {
+            if (raw[i]) g->raw_seen_mask |= (uint8_t)(1u << i);
+        }
+    }
+
     for (int i = 0; i < 2; i++) {
         if (raw[i] == g->down[i]) {
             g->cnt[i] = 0;
@@ -259,40 +354,29 @@ static void gesture_step(gesture_t *g, uint32_t now, const bool raw[2])
         if (++g->cnt[i] < PEDAL_DEBOUNCE_N) {
             continue;
         }
+
         g->down[i] = raw[i];
         g->cnt[i] = 0;
 
         if (raw[i]) {
-            if (!g->press_active) {
-                if (g->seq_n &&
-                    (uint32_t)(now - g->seq_released_ms) > PEDAL_TAP_GAP_MS) {
-                    gesture_emit(g->seq_mask, 1);
-                    g->seq_n = 0;
-                }
-                g->press_active = true;
-                g->press_invalid = false;
-                g->press_mask = (uint8_t)(1u << i);
-                g->press_started_ms = now;
-            } else if (g->press_mask != 0x03) {
-                const uint8_t other = (uint8_t)(1u << (1 - i));
-                if ((g->press_mask & other) && g->down[1 - i] &&
-                    (uint32_t)(now - g->press_started_ms) <= PEDAL_CHORD_MS) {
-                    g->press_mask = 0x03;
-                } else {
-                    g->press_invalid = true;
-                }
+            if (!g->collecting) {
+                g->collecting = true;
+                g->invalid = false;
+                g->taps[0] = 0;
+                g->taps[1] = 0;
+                g->raw_seen_mask = 0;
             }
+            g->fully_released = false;
+            g->raw_seen_mask |= (uint8_t)(1u << i);
+            if (g->taps[i] < 2) {
+                g->pressed_ms[i][g->taps[i]++] = now;
+            } else {
+                g->invalid = true;
+            }
+        } else if (g->collecting && !g->down[0] && !g->down[1]) {
+            g->fully_released = true;
+            g->last_release_ms = now;
         }
-    }
-
-    if (g->press_active && !g->down[0] && !g->down[1]) {
-        gesture_finish_tap(g, now);
-    }
-
-    if (!g->press_active && g->seq_n &&
-        (uint32_t)(now - g->seq_released_ms) >= PEDAL_TAP_GAP_MS) {
-        gesture_emit(g->seq_mask, 1);
-        g->seq_n = 0;
     }
 }
 
@@ -317,61 +401,87 @@ static void pedal_task(void *arg)
 }
 
 static lora_t           *s_radio;
-static SemaphoreHandle_t s_tx_mtx;
-static uint32_t          s_cycle;
 static int64_t           s_last_tx_us;
-static uint8_t           s_burst_cmd, s_burst_left, s_zero_left;
+static uint8_t           s_burst_cmd, s_burst_left, s_zero_left = CMD_ZERO_CYCLES;
 static bool              s_cmd_logged;
-static TaskHandle_t      s_ring_task;
+static uint8_t s_cmd_seq;
+static uint32_t s_burst_epoch;
+static uint32_t          s_tx_ok_count;
+static uint32_t          s_tx_error_count;
+static uint32_t          s_tx_error_logged_ms;
+static bool              s_tx_error_active;
+static bool              s_tx_error_notified;
 
-static uint8_t cmd_next(void)
+static uint8_t cmd_next(uint8_t *target, uint8_t *seq)
 {
+    uint32_t epoch;
+    portENTER_CRITICAL(&s_mux);
+    *target = s_active_id;
+    epoch = s_selection_epoch;
+    portEXIT_CRITICAL(&s_mux);
+    *seq = s_cmd_seq;
+    if (s_burst_epoch != epoch) {
+        s_burst_left = 0;
+        s_zero_left = 0;
+    }
     if (s_burst_left > 0) {
-        if (--s_burst_left == 0) {
-            s_zero_left = CMD_ZERO_CYCLES;
-        }
+        if (--s_burst_left == 0) s_zero_left = CMD_ZERO_CYCLES;
         return s_burst_cmd;
     }
     if (s_zero_left > 0) {
         s_zero_left--;
         return CMD_NONE;
     }
-    uint8_t ev;
-    if (xQueueReceive(s_cmd_q, &ev, 0) == pdTRUE) {
-        s_burst_cmd = ev;
+    command_item_t ev;
+    while (xQueueReceive(s_switch_q, &ev, 0) == pdTRUE ||
+           xQueueReceive(s_cmd_q, &ev, 0) == pdTRUE) {
+        if (ev.epoch != epoch || ev.target != *target) continue;
+        s_burst_cmd = ev.cmd;
+        s_burst_epoch = epoch;
         s_cmd_logged = false;
         s_burst_left = CMD_BURST_CYCLES - 1;
-        if (s_burst_left == 0) {
-            s_zero_left = CMD_ZERO_CYCLES;
-        }
-        portENTER_CRITICAL(&s_mux);
-        s_st.last_cmd = ev;
-        portEXIT_CRITICAL(&s_mux);
-        return ev;
+        *seq = ++s_cmd_seq;
+        return ev.cmd;
     }
     return CMD_NONE;
 }
 
-static void ring_broadcast_locked(void)
+static void ring_broadcast(void)
 {
-    uint8_t cmd = cmd_next();
-    const uint8_t pkt[PKT_LEN] = { s_node_id, (uint8_t)(cmd << 4), 0x00 };
+    uint8_t target, seq;
+    uint8_t cmd = cmd_next(&target, &seq);
+    const uint8_t pkt[PKT_LEN] = { s_node_id, (uint8_t)((cmd << 4) | target), seq };
 
     int64_t t = esp_timer_get_time();
     esp_err_t err = lora_send(s_radio, pkt, PKT_LEN, 0);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Gagal kirim LoRa: %s", esp_err_to_name(err));
-    } else if (cmd != CMD_NONE && !s_cmd_logged) {
-        ESP_LOGI(TAG, "KIRIM CMD 0x%02X: %s", (unsigned)cmd, cmd_name(cmd));
-        ESP_LOGI(TAG, "PPM VALUE: %d, %d", PPM_S_Drone, PPM_S_Cam);
-        s_cmd_logged = true;
+        s_tx_error_count++;
+        uint32_t now_ms = (uint32_t)(t / 1000);
+        if (s_tx_error_count == 1 || (uint32_t)(now_ms - s_tx_error_logged_ms) >= MAIN_TX_ERROR_LOG_MS) {
+            ESP_LOGE(TAG, "TX LoRa gagal (%s), total=%lu", esp_err_to_name(err),
+                     (unsigned long)s_tx_error_count);
+            s_tx_error_logged_ms = now_ms;
+            s_tx_error_notified = true;
+        }
+        s_tx_error_active = true;
+    } else {
+        s_tx_ok_count++;
+        if (s_tx_error_active && s_tx_error_notified) {
+            ESP_LOGI(TAG, "TX LoRa kembali normal, total gagal=%lu", (unsigned long)s_tx_error_count);
+            s_tx_error_notified = false;
+        }
+        s_tx_error_active = false;
+        if (cmd != CMD_NONE && !s_cmd_logged) {
+            ESP_LOGI(TAG, "CMD 0x%02X terkirim: %s", (unsigned)cmd, cmd_name(cmd));
+            s_cmd_logged = true;
+        }
     }
-    s_cycle++;
 
     portENTER_CRITICAL(&s_mux);
     if (s_last_tx_us != 0) {
         s_st.cycle_us = (uint32_t)(t - s_last_tx_us);
     }
+    s_st.tx_ok = s_tx_ok_count;
     portEXIT_CRITICAL(&s_mux);
     s_last_tx_us = t;
 }
@@ -384,6 +494,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         return;
     }
     const uint8_t id = p->data[0], b1 = p->data[1], b2 = p->data[2];
+    const uint32_t rx_ms = millis();
     if (id == s_node_id) {
         return;
     }
@@ -391,9 +502,11 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     portENTER_CRITICAL(&s_mux);
     switch (id) {
     case NODE_PANTRY:
+        if (((b2 >> 5) & 3u) != s_active_id) { portEXIT_CRITICAL(&s_mux); return; }
         s_st.red = b1 >> 4;
         s_st.green = b1 & 0x0F;
-        s_st.pantry_land = b2 >> 4;
+        s_st.pantry_land = (b2 >> 4) & 1u;
+        s_st.pantry_seen = true;
         break;
     case NODE_ICE:
         s_st.ball = b1 >> 4;
@@ -404,10 +517,14 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         s_st.oven_land = b1 & 0x0F;
         break;
     case NODE_DRONE:
-        s_st.drone = b1 >> 4;
+        if (((b1 >> 4) & 3u) != s_active_id) {
+            portEXIT_CRITICAL(&s_mux);
+            return;
+        }
+        s_st.drone = (b1 >> 4) & 3u;
         s_st.payload = (uint16_t)(((b1 & 0x0F) << 8) | b2);
-        s_st.streak = 0;
-        s_st.link_ok = true;
+        s_st.drone_seen = true;
+        link_note_reply_locked(rx_ms);
         break;
     default:
         break;
@@ -418,42 +535,19 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         return;
     }
 
-    xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
-    ring_broadcast_locked();
-    xSemaphoreGive(s_tx_mtx);
-    if (s_ring_task) {
-        xTaskNotifyGive(s_ring_task);
-    }
+    if (s_ring_task) xTaskNotifyGive(s_ring_task);
 }
 
 static void ring_task(void *arg)
 {
     (void)arg;
-
-    xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
-    ring_broadcast_locked();
-    uint32_t seen = s_cycle;
-    xSemaphoreGive(s_tx_mtx);
-
     for (;;) {
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ring_timeout_ms())) > 0) {
-            xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
-            seen = s_cycle;
-            xSemaphoreGive(s_tx_mtx);
-            continue;
-        }
-        xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
-        if (s_cycle == seen) {
+        ring_broadcast();
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ring_timeout_ms())) == 0) {
             portENTER_CRITICAL(&s_mux);
             s_st.timeouts++;
-            if (++s_st.streak >= LINK_LOST_STREAK) {
-                s_st.link_ok = false;
-            }
             portEXIT_CRITICAL(&s_mux);
-            ring_broadcast_locked();
         }
-        seen = s_cycle;
-        xSemaphoreGive(s_tx_mtx);
     }
 }
 
@@ -470,7 +564,7 @@ static esp_err_t radio_init(void)
     cfg.header_mode = LORA_HEADER_IMPLICIT;
     cfg.implicit_payload_len = PKT_LEN;
     cfg.ldro = LORA_LDRO_OFF;
-    cfg.tx_power_mw = 9;
+    cfg.tx_power_mw = LORA_TX_POWER_MW;
 
     esp_err_t err = lora_begin(&cfg, &s_radio);
     if (err != ESP_OK) {
@@ -481,27 +575,91 @@ static esp_err_t radio_init(void)
     return ESP_OK;
 }
 
+static void decode_slots(uint16_t packed, char slots[7], uint8_t *red, uint8_t *green)
+{
+    *red = 0;
+    *green = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        uint8_t v = (uint8_t)((packed >> (10 - 2 * i)) & 3u);
+        slots[i] = v == 1 ? 'R' : v == 2 ? 'G' : v == 0 ? '-' : '?';
+        if (v == 1) (*red)++;
+        if (v == 2) (*green)++;
+    }
+    slots[6] = '\0';
+}
+
 static void display_task(void *arg)
 {
     (void)arg;
+    bool prev_link = false;
+    bool first_link_log = true;
+    bool prev_pantry = false;
+    bool prev_drone = false;
+    uint8_t prev_stock_red = 0;
+    uint8_t prev_stock_green = 0;
+    uint8_t prev_dock = 0;
+    uint8_t prev_drone_id = 0;
+    uint16_t prev_payload = 0;
+    uint32_t last_status_log_ms = millis();
     for (;;) {
         ring_state_t s;
+        uint32_t now_ms = millis();
         portENTER_CRITICAL(&s_mux);
+        link_refresh_locked(now_ms);
         s = s_st;
         portEXIT_CRITICAL(&s_mux);
 
-        oled_printf(0, 0, "DRONE:%X LINK:%s", s.drone, s.link_ok ? "OK" : "LOST");
+        char slots[7];
+        uint8_t red = 0, green = 0;
+        decode_slots(s.payload, slots, &red, &green);
+        if (first_link_log || s.link_ok != prev_link) {
+            first_link_log = false;
+            ESP_LOGI(TAG, "LINK Drone: %s", s.link_ok ? "TERHUBUNG" : "TERPUTUS");
+            prev_link = s.link_ok;
+        }
+        if (s.pantry_seen && (!prev_pantry || s.pantry_land != prev_dock ||
+                              s.red != prev_stock_red || s.green != prev_stock_green)) {
+            ESP_LOGI(TAG, "PANTRY: dock=%s, stok merah=%u hijau=%u",
+                     s.pantry_land ? "YA" : "TIDAK", (unsigned)s.red, (unsigned)s.green);
+            prev_pantry = true;
+            prev_dock = s.pantry_land;
+            prev_stock_red = s.red;
+            prev_stock_green = s.green;
+        }
+        if (s.drone_seen && (!prev_drone || s.drone != prev_drone_id || s.payload != prev_payload)) {
+            ESP_LOGI(TAG, "DRONE %u: slot=%s, merah=%u hijau=%u",
+                     (unsigned)s.drone, slots, (unsigned)red, (unsigned)green);
+            prev_drone = true;
+            prev_drone_id = s.drone;
+            prev_payload = s.payload;
+        }
+        if ((uint32_t)(now_ms - last_status_log_ms) >= MAIN_STATUS_LOG_MS) {
+            last_status_log_ms = now_ms;
+            if (s.drone_seen) {
+                ESP_LOGI(TAG, "RING: link=%s, TX1=%lu, timeout=%lu, usia balasan=%lu ms",
+                         s.link_ok ? "OK" : "PUTUS", (unsigned long)s.tx_ok,
+                         (unsigned long)s.timeouts,
+                         (unsigned long)(uint32_t)(now_ms - s.last_drone_rx_ms));
+            } else {
+                ESP_LOGI(TAG, "RING: link=PUTUS, TX1=%lu, timeout=%lu, balasan Drone belum ada",
+                         (unsigned long)s.tx_ok, (unsigned long)s.timeouts);
+            }
+        }
+
+        oled_printf(0, 0, "DRONE:%X LINK:%s", (unsigned)s.drone, s.link_ok ? "OK" : "LOST");
         oled_printf(0, 1, "CMD:%s", cmd_name(s.last_cmd));
         oled_printf(0, 2, "----- DATA PRS -----");
-        oled_printf(0, 3, "PANTRY R:%X G:%X L:%X", s.red, s.green, s.pantry_land);
-        oled_printf(0, 4, "ICE B:%X/%X OVEN C:%X/%X",
-                    s.ball, s.ice_land, s.cube, s.oven_land);
+        if (s.pantry_seen && s.link_ok) oled_printf(0, 3, "PANTRY R:%X G:%X L:%X", (unsigned)s.red, (unsigned)s.green, (unsigned)s.pantry_land);
+        else oled_printf(0, 3, "PANTRY R:- G:- L:-");
+        oled_printf(0, 4, "ICE B:-/- OVEN C:-/-");
         oled_printf(0, 5, "----- DATA RING -----");
-        oled_printf(0, 6, "PAY:%03X CYC:%luUS", s.payload, (unsigned long)s.cycle_us);
+        if (s.link_ok) oled_printf(0, 6, "PAY:%03X CYC:%luUS", (unsigned)s.payload, (unsigned long)s.cycle_us);
+        else oled_printf(0, 6, "PAY:--- CYC:%luUS", (unsigned long)s.cycle_us);
         oled_printf(0, 7, "TIMEOUT:%lu", (unsigned long)s.timeouts);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
+
 
 static inline int ppmClamp(int v) {
     if (v < 1000) return 1000;
@@ -510,6 +668,7 @@ static inline int ppmClamp(int v) {
 }
 
 static void ppmOut(void *arg) {
+    (void)arg;
     rmt_channel_handle_t tx_chan = NULL;
     rmt_encoder_handle_t enc = NULL;
 
@@ -532,11 +691,22 @@ static void ppmOut(void *arg) {
         .flags.eot_level = PPM_IDLE_LEVEL,
     };
 
-    rmt_symbol_word_t sym[PPM_CH_NUM + 1];   
+    rmt_symbol_word_t sym[PPM_CH_NUM + 1];
+    uint32_t frames = 0;
+    uint32_t last_log_ms = millis();
+    int prev_drone = -1, prev_cam = -1;
+    int64_t last_start_us = 0;
+    uint32_t max_interval_us = 0;
+    ESP_LOGI(TAG, "PPM RMT siap: GPIO%d, frame=%d us, pulse=%d us, CH=%d, polarity=%s",
+             (int)PIN_PPM_OUT, PPM_FRAME_US, PPM_PULSE_US, PPM_CH_NUM,
+             PPM_PULSE_LEVEL ? "POS" : "NEG");
 
     while (1) {
-        int ch[PPM_CH_NUM] = { ppmClamp(PPM_S_Drone), ppmClamp(PPM_S_Cam),
-                               1500, 1500, 1500, 1500, 1500, 1500 };
+        portENTER_CRITICAL(&s_mux);
+        int drone = ppmClamp(PPM_S_Drone);
+        int cam = ppmClamp(PPM_S_Cam);
+        portEXIT_CRITICAL(&s_mux);
+        int ch[PPM_CH_NUM] = { drone, cam, 1500, 1500, 1500, 1500, 1500, 1500 };
         int total = 0;
 
         for (int i = 0; i < PPM_CH_NUM; i++) {
@@ -552,20 +722,40 @@ static void ppmOut(void *arg) {
         sym[PPM_CH_NUM].level1    = PPM_IDLE_LEVEL;
         sym[PPM_CH_NUM].duration1 = PPM_FRAME_US - total - PPM_PULSE_US;
 
+        int64_t start_us = esp_timer_get_time();
+        if (last_start_us != 0) {
+            uint32_t interval = (uint32_t)(start_us - last_start_us);
+            if (interval > max_interval_us) max_interval_us = interval;
+        }
+        last_start_us = start_us;
         ESP_ERROR_CHECK(rmt_transmit(tx_chan, enc, sym, sizeof(sym), &trans_cfg));
         ESP_ERROR_CHECK(rmt_tx_wait_all_done(tx_chan, portMAX_DELAY));
+        frames++;
+        if (drone != prev_drone || cam != prev_cam) {
+            ESP_LOGI(TAG, "PPM FRAME DONE: CH1=%d CH2=%d us", drone, cam);
+            prev_drone = drone;
+            prev_cam = cam;
+        }
+        uint32_t now_ms = millis();
+        if ((uint32_t)(now_ms - last_log_ms) >= PPM_LOG_MS) {
+            ESP_LOGI(TAG, "PPM STATUS: frames=%lu max_submit_interval=%lu us CH1=%d CH2=%d",
+                     (unsigned long)frames, (unsigned long)max_interval_us, drone, cam);
+            last_log_ms = now_ms;
+            max_interval_us = 0;
+        }
     }
 }
 
 void app_main(void)
 {
+
     esp_log_level_set("lora", ESP_LOG_WARN);
     esp_log_level_set("oled", ESP_LOG_WARN);
 
-    s_cmd_q = xQueueCreate(4, sizeof(uint8_t));
+    s_cmd_q = xQueueCreate(4, sizeof(command_item_t));
+    s_switch_q = xQueueCreate(8, sizeof(command_item_t));
     s_buzzer_q = xQueueCreate(8, sizeof(buzzer_event_t));
-    s_tx_mtx = xSemaphoreCreateMutex();
-    configASSERT(s_cmd_q && s_buzzer_q && s_tx_mtx);
+    configASSERT(s_cmd_q && s_switch_q && s_buzzer_q);
 
     ESP_ERROR_CHECK(pinMode(BUZZER_PIN, OUTPUT));
     digitalWrite(BUZZER_PIN, !BUZZER_ACTIVE_LEVEL);
@@ -577,10 +767,27 @@ void app_main(void)
     oled_printf(0, 0, "MAIN CONTROL");
     oled_printf(0, 1, "LORA INIT");
 
-    ESP_ERROR_CHECK(radio_init());
-    ESP_ERROR_CHECK(lora_start_receive(s_radio, on_rx, NULL));
-    xTaskCreate(pedal_task,   "pedal",   3072, NULL, 4,  NULL);
-    xTaskCreate(display_task, "display", 3072, NULL, 2,  NULL);
-    xTaskCreate(ring_task,    "ring",    3072, NULL, 10, &s_ring_task);
-    xTaskCreate(ppmOut, "ppmOut", 3072, NULL, 5, NULL);
+    esp_err_t radio_err = ESP_OK;
+    s_ppm_only = PPM_BENCH_ONLY != 0;
+    if (!s_ppm_only) {
+        radio_err = radio_init();
+        if (radio_err == ESP_OK) radio_err = lora_start_receive(s_radio, on_rx, NULL);
+        if (radio_err != ESP_OK) {
+            s_ppm_only = true;
+            ESP_LOGE(TAG, "LoRa gagal startup: %s; uji PPM saja", esp_err_to_name(radio_err));
+        }
+    }
+    configASSERT(xTaskCreate(pedal_task, "pedal", 3072, NULL, 4, NULL) == pdPASS);
+    if (!s_ppm_only) {
+        configASSERT(xTaskCreate(display_task, "display", 3072, NULL, 2, NULL) == pdPASS);
+        configASSERT(xTaskCreate(ring_task, "ring", 3072, NULL, 10, &s_ring_task) == pdPASS);
+        ESP_LOGI(TAG, "SIAP: Main V5, Node 1, ring 1->2->5->1, LoRa=%.0f mW", (double)LORA_TX_POWER_MW);
+    } else {
+        oled_clear();
+        oled_printf(0, 0, "MAIN CONTROL");
+        oled_printf(0, 1, "PPM BENCH ONLY");
+        ESP_LOGW(TAG, "PPM ONLY: uji aksesori di meja, tanpa kendali terbang; CMD pick/drop diabaikan");
+    }
+    configASSERT(xTaskCreate(ppmOut, "ppmOut", 3072, NULL, 5, NULL) == pdPASS);
+    ESP_LOGW(TAG, "Verifikasi PPM di trainer dengan RF/motor dinonaktifkan sebelum menghubungkan receiver");
 }

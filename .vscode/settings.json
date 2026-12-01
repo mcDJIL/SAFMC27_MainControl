@@ -25,7 +25,7 @@
     "--query-driver=**",
     "--compile-commands-dir=/home/arvito/Documents/Codes/SAFMC27_MainControl/build"
   ],
-  "idf.currentSetup": "/home/arvito/.espressif/v6.0.2/esp-idf",
+  "idf.currentSetup": "/home/areal/.espressif/v6.1/esp-idf",
   "idf.port": "/dev/ttyACM0",
   "idf.flashType": "UART",
   "idf.openOcdConfigs": [
