@@ -24,6 +24,103 @@
 
 static const char *TAG = "MAINCTRL";
 
+/* Trial diagnostik ring 1->2->5->1. Semua node harus memakai format 3 byte lama.
+ * Ubah satu parameter pada satu waktu; mode diagnostik default menolak pick/drop.
+ * Putus suplai aktuator dan nonaktifkan propeller/ESC selama pengukuran. */
+#define RING_DIAG_ONLY        0
+#define RING_GUARD_MS         5U
+#define RING_TX_TIMEOUT_MS   20U
+
+typedef struct {
+    uint32_t rx, accepted, last_ms, max_gap_ms;
+    int16_t rssi;
+    float snr;
+} ring_diag_peer_t;
+static portMUX_TYPE s_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static ring_diag_peer_t s_diag_peer[6];
+static uint32_t s_diag_crc, s_diag_len, s_diag_other;
+static uint32_t s_diag_tx_ok, s_diag_tx_fail, s_diag_tx_last_us, s_diag_tx_max_us;
+
+static bool diag_rx(const lora_packet_t *p)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_diag_mux);
+    if (!p->crc_ok) s_diag_crc++;
+    else if (p->len != 3) s_diag_len++;
+    else if (p->data[0] < 1 || p->data[0] > 5) s_diag_other++;
+    else {
+        ring_diag_peer_t *d = &s_diag_peer[p->data[0]];
+        d->rx++;
+        d->rssi = p->rssi;
+        d->snr = p->snr;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_diag_mux);
+    return ok;
+}
+
+static void diag_accept(uint8_t id)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL(&s_diag_mux);
+    ring_diag_peer_t *d = &s_diag_peer[id];
+    if (d->accepted) {
+        uint32_t gap = now - d->last_ms;
+        if (gap > d->max_gap_ms) d->max_gap_ms = gap;
+    }
+    d->accepted++;
+    d->last_ms = now;
+    portEXIT_CRITICAL(&s_diag_mux);
+}
+
+static esp_err_t ring_send(lora_t *radio, const uint8_t *pkt, size_t len)
+{
+    /* Tambahan satu tick: delay nominal tidak kurang dari nilai guard.
+     * Delay dilakukan sebelum TX, bukan busy wait, agar task RX/timer dapat berjalan. */
+    if (RING_GUARD_MS) vTaskDelay(pdMS_TO_TICKS(RING_GUARD_MS) + 1);
+    int64_t start = esp_timer_get_time();
+    esp_err_t err = lora_send(radio, pkt, len, RING_TX_TIMEOUT_MS);
+    uint32_t elapsed = (uint32_t)(esp_timer_get_time() - start);
+    portENTER_CRITICAL(&s_diag_mux);
+    if (err == ESP_OK) s_diag_tx_ok++; else s_diag_tx_fail++;
+    s_diag_tx_last_us = elapsed;
+    if (elapsed > s_diag_tx_max_us) s_diag_tx_max_us = elapsed;
+    portEXIT_CRITICAL(&s_diag_mux);
+    return err;
+}
+
+static void diag_report(uint8_t self)
+{
+    ring_diag_peer_t peer[6];
+    uint32_t crc, len, other, txok, txfail, txlast, txmax;
+    portENTER_CRITICAL(&s_diag_mux);
+    for (int i = 0; i < 6; i++) peer[i] = s_diag_peer[i];
+    crc = s_diag_crc; len = s_diag_len; other = s_diag_other;
+    txok = s_diag_tx_ok; txfail = s_diag_tx_fail;
+    txlast = s_diag_tx_last_us; txmax = s_diag_tx_max_us;
+    portEXIT_CRITICAL(&s_diag_mux);
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    ESP_LOGI(TAG, "RADIO: tx_ok=%lu tx_fail=%lu tx_last=%lu us tx_max=%lu us crc=%lu bad_len=%lu other=%lu",
+             (unsigned long)txok, (unsigned long)txfail, (unsigned long)txlast,
+             (unsigned long)txmax, (unsigned long)crc, (unsigned long)len, (unsigned long)other);
+    const uint8_t ids[] = {1, 2, 5};
+    for (unsigned i = 0; i < sizeof(ids)/sizeof(ids[0]); i++) {
+        uint8_t id = ids[i];
+        if (id == self) continue;
+        const ring_diag_peer_t *d = &peer[id];
+        if (!d->accepted) {
+            ESP_LOGI(TAG, "RX%u: raw=%lu valid=0 age=NA max_gap=NA RSSI=%d SNR=%.1f",
+                     (unsigned)id, (unsigned long)d->rx, (int)d->rssi, (double)d->snr);
+        } else {
+            ESP_LOGI(TAG, "RX%u: raw=%lu valid=%lu age=%lu ms max_gap=%lu ms RSSI=%d SNR=%.1f",
+                     (unsigned)id, (unsigned long)d->rx, (unsigned long)d->accepted,
+                     (unsigned long)(now - d->last_ms), (unsigned long)d->max_gap_ms,
+                     (int)d->rssi, (double)d->snr);
+        }
+    }
+}
+
+
 #define PIN_PPM_OUT        GPIO_NUM_2
 #define PPM_RESOLUTION_HZ  1000000
 #define PPM_FRAME_US       22500
@@ -69,8 +166,7 @@ static bool s_ppm_only;
 #define CMD_BURST_CYCLES   3
 #define CMD_ZERO_CYCLES    4
 
-#define RING_WAIT_HOPS     4
-#define RING_MARGIN_HOPS   2
+#define RING_TIMEOUT_MS    60U /* Eksperimen ring 3 node; ukur sebelum finalisasi. */
 #define LINK_LOST_AFTER_MS      1500U
 #define LINK_RECOVERY_WINDOW_MS 1000U
 #define LINK_RECOVERY_FRAMES    3U
@@ -89,11 +185,10 @@ enum {
 };
 
 static const uint8_t s_node_id = NODE_MAIN;
-static uint32_t      s_hop_ms  = 5;
 
 static uint32_t ring_timeout_ms(void)
 {
-    return (RING_WAIT_HOPS + RING_MARGIN_HOPS) * s_hop_ms;
+    return RING_TIMEOUT_MS;
 }
 
 enum {
@@ -450,10 +545,11 @@ static void ring_broadcast(void)
 {
     uint8_t target, seq;
     uint8_t cmd = cmd_next(&target, &seq);
+    if (RING_DIAG_ONLY) cmd = CMD_NONE;
     const uint8_t pkt[PKT_LEN] = { s_node_id, (uint8_t)((cmd << 4) | target), seq };
 
     int64_t t = esp_timer_get_time();
-    esp_err_t err = lora_send(s_radio, pkt, PKT_LEN, 0);
+    esp_err_t err = ring_send(s_radio, pkt, PKT_LEN);
     if (err != ESP_OK) {
         s_tx_error_count++;
         uint32_t now_ms = (uint32_t)(t / 1000);
@@ -490,9 +586,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
 {
     (void)radio;
     (void)ctx;
-    if (!p->crc_ok || p->len != PKT_LEN) {
-        return;
-    }
+    if (!diag_rx(p)) return;
     const uint8_t id = p->data[0], b1 = p->data[1], b2 = p->data[2];
     const uint32_t rx_ms = millis();
     if (id == s_node_id) {
@@ -503,6 +597,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     switch (id) {
     case NODE_PANTRY:
         if (((b2 >> 5) & 3u) != s_active_id) { portEXIT_CRITICAL(&s_mux); return; }
+        diag_accept(NODE_PANTRY);
         s_st.red = b1 >> 4;
         s_st.green = b1 & 0x0F;
         s_st.pantry_land = (b2 >> 4) & 1u;
@@ -521,6 +616,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
             portEXIT_CRITICAL(&s_mux);
             return;
         }
+        diag_accept(NODE_DRONE);
         s_st.drone = (b1 >> 4) & 3u;
         s_st.payload = (uint16_t)(((b1 & 0x0F) << 8) | b2);
         s_st.drone_seen = true;
@@ -542,6 +638,7 @@ static void ring_task(void *arg)
 {
     (void)arg;
     for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, 0); /* Buang notifikasi tertinggal; bukan ID round. */
         ring_broadcast();
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ring_timeout_ms())) == 0) {
             portENTER_CRITICAL(&s_mux);
@@ -561,6 +658,7 @@ static esp_err_t radio_init(void)
     cfg.cr = LORA_CR_4_5;
     cfg.preamble_len = 6;
     cfg.crc = true;
+    cfg.keep_crc_error_packets = true; /* CRC rusak hanya dihitung, tidak diproses. */
     cfg.header_mode = LORA_HEADER_IMPLICIT;
     cfg.implicit_payload_len = PKT_LEN;
     cfg.ldro = LORA_LDRO_OFF;
@@ -635,6 +733,8 @@ static void display_task(void *arg)
         }
         if ((uint32_t)(now_ms - last_status_log_ms) >= MAIN_STATUS_LOG_MS) {
             last_status_log_ms = now_ms;
+            diag_report(NODE_MAIN);
+            ESP_LOGI(TAG, "CYCLE: %lu us | ring_timeout=%u ms", (unsigned long)s.cycle_us, (unsigned)RING_TIMEOUT_MS);
             if (s.drone_seen) {
                 ESP_LOGI(TAG, "RING: link=%s, TX1=%lu, timeout=%lu, usia balasan=%lu ms",
                          s.link_ok ? "OK" : "PUTUS", (unsigned long)s.tx_ok,
@@ -748,6 +848,7 @@ static void ppmOut(void *arg) {
 
 void app_main(void)
 {
+    ESP_LOGI(TAG, "RING DIAG=%d guard=%u ms TX timeout=%u ms", RING_DIAG_ONLY, (unsigned)RING_GUARD_MS, (unsigned)RING_TX_TIMEOUT_MS);
 
     esp_log_level_set("lora", ESP_LOG_WARN);
     esp_log_level_set("oled", ESP_LOG_WARN);
@@ -781,7 +882,7 @@ void app_main(void)
     if (!s_ppm_only) {
         configASSERT(xTaskCreate(display_task, "display", 3072, NULL, 2, NULL) == pdPASS);
         configASSERT(xTaskCreate(ring_task, "ring", 3072, NULL, 10, &s_ring_task) == pdPASS);
-        ESP_LOGI(TAG, "SIAP: Main V5, Node 1, ring 1->2->5->1, LoRa=%.0f mW", (double)LORA_TX_POWER_MW);
+        ESP_LOGI(TAG, "SIAP: Main V5-RING-DIAG, Node 1, ring 1->2->5->1, LoRa=%.0f mW", (double)LORA_TX_POWER_MW);
     } else {
         oled_clear();
         oled_printf(0, 0, "MAIN CONTROL");
