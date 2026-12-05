@@ -352,7 +352,7 @@ static void gesture_emit(uint8_t mask, uint8_t n)
     if (s_ppm_only && !switching) return;
     portENTER_CRITICAL(&s_mux);
     if (cmd == CMD_SW_CAM) {
-        PPM_S_Cam = PPM_S_Cam == 1000 ? 1500 : 1000;
+        PPM_S_Cam = PPM_S_Cam == 1000 ? 1503 : 1000;
     }
     if (cmd == CMD_SW_DRONE) {
         PPM_S_Drone = PPM_S_Drone == 1000 ? 1500 : PPM_S_Drone == 1500 ? 2000 : 1000;
