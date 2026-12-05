@@ -30,6 +30,7 @@ static const char *TAG = "MAINCTRL";
 #define RING_DIAG_ONLY        0
 #define RING_GUARD_MS         5U
 #define RING_TX_TIMEOUT_MS   20U
+#define RING_RESTART_GUARD_MS 10U
 
 typedef struct {
     uint32_t rx, accepted, last_ms, max_gap_ms;
@@ -166,7 +167,7 @@ static bool s_ppm_only;
 #define CMD_BURST_CYCLES   3
 #define CMD_ZERO_CYCLES    4
 
-#define RING_TIMEOUT_MS    60U /* Eksperimen ring 3 node; ukur sebelum finalisasi. */
+#define RING_TIMEOUT_MS    80U /* Eksperimen ring 3 node; ukur sebelum finalisasi. */
 #define LINK_LOST_AFTER_MS      1500U
 #define LINK_RECOVERY_WINDOW_MS 1000U
 #define LINK_RECOVERY_FRAMES    3U
@@ -351,7 +352,7 @@ static void gesture_emit(uint8_t mask, uint8_t n)
     if (s_ppm_only && !switching) return;
     portENTER_CRITICAL(&s_mux);
     if (cmd == CMD_SW_CAM) {
-        PPM_S_Cam = PPM_S_Cam == 1000 ? 1503 : PPM_S_Cam == 1503 ? 2000 : 1000;
+        PPM_S_Cam = PPM_S_Cam == 1000 ? 1500 : 1000;
     }
     if (cmd == CMD_SW_DRONE) {
         PPM_S_Drone = PPM_S_Drone == 1000 ? 1500 : PPM_S_Drone == 1500 ? 2000 : 1000;
@@ -634,16 +635,29 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     if (s_ring_task) xTaskNotifyGive(s_ring_task);
 }
 
+
+
 static void ring_task(void *arg)
 {
     (void)arg;
+
     for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, 0); /* Buang notifikasi tertinggal; bukan ID round. */
+        (void)ulTaskNotifyTake(pdTRUE, 0);
+
         ring_broadcast();
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ring_timeout_ms())) == 0) {
+
+        if (ulTaskNotifyTake(
+                pdTRUE,
+                pdMS_TO_TICKS(ring_timeout_ms())
+            ) == 0) {
+
             portENTER_CRITICAL(&s_mux);
             s_st.timeouts++;
             portEXIT_CRITICAL(&s_mux);
+
+            vTaskDelay(
+                pdMS_TO_TICKS(RING_RESTART_GUARD_MS)
+            );
         }
     }
 }
