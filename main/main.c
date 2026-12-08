@@ -24,12 +24,11 @@
 
 static const char *TAG = "MAINCTRL";
 
-/* Trial diagnostik ring 1->2->5->1. Semua node harus memakai format 3 byte lama.
- * Ubah satu parameter pada satu waktu; mode diagnostik default menolak pick/drop.
- * Putus suplai aktuator dan nonaktifkan propeller/ESC selama pengukuran. */
+/* Trial stabilisasi ring 1->2->5->1 (SF7, BW 250K, Explicit Header, 50 mW).
+ * Semua node memakai format 3 byte yang sama. */
 #define RING_DIAG_ONLY        0
-#define RING_GUARD_MS         5U
-#define RING_TX_TIMEOUT_MS   20U
+#define RING_GUARD_MS         4U
+#define RING_TX_TIMEOUT_MS   35U
 #define RING_RESTART_GUARD_MS 10U
 
 typedef struct {
@@ -62,6 +61,7 @@ static bool diag_rx(const lora_packet_t *p)
 
 static void diag_accept(uint8_t id)
 {
+    if (id < 1 || id > 5) return;
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     portENTER_CRITICAL(&s_diag_mux);
     ring_diag_peer_t *d = &s_diag_peer[id];
@@ -74,11 +74,8 @@ static void diag_accept(uint8_t id)
     portEXIT_CRITICAL(&s_diag_mux);
 }
 
-static esp_err_t ring_send(lora_t *radio, const uint8_t *pkt, size_t len)
+static esp_err_t ring_send_now(lora_t *radio, const uint8_t *pkt, size_t len)
 {
-    /* Tambahan satu tick: delay nominal tidak kurang dari nilai guard.
-     * Delay dilakukan sebelum TX, bukan busy wait, agar task RX/timer dapat berjalan. */
-    if (RING_GUARD_MS) vTaskDelay(pdMS_TO_TICKS(RING_GUARD_MS) + 1);
     int64_t start = esp_timer_get_time();
     esp_err_t err = lora_send(radio, pkt, len, RING_TX_TIMEOUT_MS);
     uint32_t elapsed = (uint32_t)(esp_timer_get_time() - start);
@@ -154,25 +151,30 @@ static bool s_ppm_only;
 #define BUZZER_ACTIVE_LEVEL HIGH
 #define BUZZER_BEEP_MS     55
 #define BUZZER_GAP_MS      90
+#define BUZZER_RESET_MS    250
 
 #define LORA_FREQ_HZ       433000000
-#define LORA_TX_POWER_MW 9.0f
+#define LORA_TX_POWER_MW   50.0f
 
 #define PEDAL_POLL_MS      5
 #define PEDAL_DEBOUNCE_N   3
 #define PEDAL_CHORD_MS     300
+#define PEDAL_HOLD_REL_MS  250
 #define PEDAL_TAP_GAP_MS   400
+#define PEDAL_HOLD_MS      3000
+#define PEDAL_MAX_ORDER    6
 #define PEDAL_LOG_REJECTED 0
 
 #define CMD_BURST_CYCLES   3
 #define CMD_ZERO_CYCLES    4
+#define CMD_QUEUE_SIZE     12
 
-#define RING_TIMEOUT_MS    80U /* Eksperimen ring 3 node; ukur sebelum finalisasi. */
+#define RING_TIMEOUT_MS         120U /* SF7 BW250K (~55 ms per siklus penuh) */
 #define LINK_LOST_AFTER_MS      1500U
 #define LINK_RECOVERY_WINDOW_MS 1000U
 #define LINK_RECOVERY_FRAMES    3U
-#define MAIN_STATUS_LOG_MS 5000
-#define MAIN_TX_ERROR_LOG_MS 10000
+#define MAIN_STATUS_LOG_MS      5000
+#define MAIN_TX_ERROR_LOG_MS    10000
 
 #define PKT_LEN 3
 _Static_assert(PKT_LEN == 3, "paket harus 3 byte");
@@ -193,25 +195,41 @@ static uint32_t ring_timeout_ms(void)
 }
 
 enum {
-    CMD_NONE     = 0x0,
-    CMD_MAIN1    = 0x1,
-    CMD_MAIN2    = 0x2,
-    CMD_OPT1     = 0x3,
-    CMD_OPT2     = 0x4,
-    CMD_SW_DRONE = 0x5,
-    CMD_SW_CAM   = 0x6,
+    CMD_NONE      = 0x0,
+    CMD_MAIN1     = 0x1,
+    CMD_MAIN2     = 0x2,
+    CMD_OPT1      = 0x3,
+    CMD_OPT2      = 0x4,
+    CMD_SW_DRONE  = 0x5,
+    CMD_SW_CAM    = 0x6,
+    CMD_RESET_PRS = 0x7,
+    CMD_DROP_ALL1 = 0x8,
+    CMD_DROP_ALL2 = 0x9,
+    CMD_BATCH_2   = 0xA,
+    CMD_BATCH_3   = 0xB,
+    CMD_BATCH_4   = 0xC,
+    CMD_BATCH_5   = 0xD,
+    CMD_BATCH_6   = 0xE,
 };
 
-static const char *cmd_name(uint8_t c)
+static const char *cmd_name(uint8_t c, bool is_red)
 {
     switch (c) {
-    case CMD_MAIN1:    return "PICK/DROP G/BALL";
-    case CMD_MAIN2:    return "PICK/DROP R/CUBE";
-    case CMD_OPT1:     return "PICK ONE BALL";
-    case CMD_OPT2:     return "PICK ONE CUBE";
-    case CMD_SW_DRONE: return "SWITCH DRONE";
-    case CMD_SW_CAM:   return "SWITCH CAM";
-    default:           return "-";
+    case CMD_MAIN1:     return "PICK/DROP G/BALL";
+    case CMD_MAIN2:     return "PICK/DROP R/CUBE";
+    case CMD_OPT1:      return "PICK ONE BALL";
+    case CMD_OPT2:      return "PICK ONE CUBE";
+    case CMD_SW_DRONE:  return "SWITCH DRONE";
+    case CMD_SW_CAM:    return "SWITCH CAM";
+    case CMD_RESET_PRS: return "RESET PRS";
+    case CMD_DROP_ALL1: return "DROP ALL G/BALL";
+    case CMD_DROP_ALL2: return "DROP ALL R/CUBE";
+    case CMD_BATCH_2:   return is_red ? "ORDER R x2" : "ORDER G x2";
+    case CMD_BATCH_3:   return is_red ? "ORDER R x3" : "ORDER G x3";
+    case CMD_BATCH_4:   return is_red ? "ORDER R x4" : "ORDER G x4";
+    case CMD_BATCH_5:   return is_red ? "ORDER R x5" : "ORDER G x5";
+    case CMD_BATCH_6:   return is_red ? "ORDER R x6" : "ORDER G x6";
+    default:            return "-";
     }
 }
 
@@ -222,6 +240,7 @@ typedef struct {
     uint8_t  drone;
     uint16_t payload;
     uint8_t  last_cmd;
+    bool     last_cmd_red;
     uint32_t cycle_us;
     uint32_t timeouts;
     uint32_t last_drone_rx_ms;
@@ -264,9 +283,10 @@ static void link_refresh_locked(uint32_t now_ms)
     }
 }
 
-typedef struct { uint8_t cmd, target; uint32_t epoch; } command_item_t;
+typedef struct { uint8_t cmd, target; uint32_t epoch; bool is_red; } command_item_t;
 static uint8_t s_active_id = 1;
 static uint32_t s_selection_epoch;
+static bool s_awaiting_reply;
 static QueueHandle_t s_cmd_q;
 static QueueHandle_t s_switch_q;
 static TaskHandle_t s_ring_task;
@@ -275,7 +295,15 @@ static QueueHandle_t s_buzzer_q;
 typedef enum {
     BUZZER_EVENT_CMD = 1,
     BUZZER_EVENT_SWITCH_DRONE,
-    BUZZER_EVENT_SWITCH_CAM
+    BUZZER_EVENT_SWITCH_CAM,
+    BUZZER_EVENT_RESET_PRS,
+    BUZZER_EVENT_DROP_ALL,
+    BUZZER_EVENT_BATCH_1,
+    BUZZER_EVENT_BATCH_2,
+    BUZZER_EVENT_BATCH_3,
+    BUZZER_EVENT_BATCH_4,
+    BUZZER_EVENT_BATCH_5,
+    BUZZER_EVENT_BATCH_6
 } buzzer_event_t;
 
 typedef struct {
@@ -312,6 +340,24 @@ static void buzzer_task(void *arg)
             continue;
         }
 
+        if (event == BUZZER_EVENT_RESET_PRS) {
+            buzzer_play_step(BUZZER_RESET_MS, 0);
+            continue;
+        }
+        if (event == BUZZER_EVENT_DROP_ALL) {
+            for (int i = 0; i < 4; i++) {
+                buzzer_play_step(45, i + 1 < 4 ? 45 : 0);
+            }
+            continue;
+        }
+        if (event >= BUZZER_EVENT_BATCH_1 && event <= BUZZER_EVENT_BATCH_6) {
+            int n = (int)(event - BUZZER_EVENT_BATCH_1 + 1);
+            for (int i = 0; i < n; i++) {
+                buzzer_play_step(45, i + 1 < n ? 55 : 0);
+            }
+            continue;
+        }
+
         int jumlah_beep = 1;
         if (event == BUZZER_EVENT_SWITCH_DRONE) jumlah_beep = 2;
         else if (event == BUZZER_EVENT_SWITCH_CAM) jumlah_beep = 3;
@@ -322,34 +368,31 @@ static void buzzer_task(void *arg)
     }
 }
 
-static void gesture_emit(uint8_t mask, uint8_t n);
-
 typedef struct {
     bool down[2];
     uint8_t cnt[2];
     bool collecting;
     bool fully_released;
     bool invalid;
+    bool hold_fired;
     uint8_t taps[2];
+    uint8_t rel_taps[2];
     uint8_t raw_seen_mask;
-    uint32_t pressed_ms[2][2];
+    uint32_t pressed_ms[2][PEDAL_MAX_ORDER];
+    uint32_t released_ms[2][PEDAL_MAX_ORDER];
     uint32_t last_release_ms;
 } gesture_t;
 
-static void gesture_emit(uint8_t mask, uint8_t n)
+static void gesture_emit_cmd(uint8_t cmd)
 {
-    uint8_t cmd = CMD_NONE;
-    if (mask == 0x02 && n == 1) cmd = CMD_MAIN1;
-    else if (mask == 0x01 && n == 1) cmd = CMD_MAIN2;
-    else if (mask == 0x02 && n == 2) cmd = CMD_OPT1;
-    else if (mask == 0x01 && n == 2) cmd = CMD_OPT2;
-    else if (mask == 0x03 && n == 2) cmd = CMD_SW_DRONE;
-    else if (mask == 0x03 && n == 1) cmd = CMD_SW_CAM;
-
     if (cmd == CMD_NONE) return;
 
     bool switching = cmd == CMD_SW_CAM || cmd == CMD_SW_DRONE;
+    bool reset_cmd = cmd == CMD_RESET_PRS;
+    bool drop_all_cmd = cmd == CMD_DROP_ALL1 || cmd == CMD_DROP_ALL2;
     if (s_ppm_only && !switching) return;
+
+    uint16_t ppm_drone, ppm_cam;
     portENTER_CRITICAL(&s_mux);
     if (cmd == CMD_SW_CAM) {
         PPM_S_Cam = PPM_S_Cam == 1000 ? 1503 : 1000;
@@ -365,23 +408,112 @@ static void gesture_emit(uint8_t mask, uint8_t n)
         s_st.payload = 0;
         s_st.drone = s_active_id;
     }
-    command_item_t item = { cmd, s_active_id, s_selection_epoch };
+    if (reset_cmd) {
+        s_st.link_ok = false;
+        s_st.drone_seen = false;
+        s_st.pantry_seen = false;
+        s_st.link_recovery_frames = 0;
+        s_st.payload = 0;
+    }
+    command_item_t item = { cmd, s_active_id, s_selection_epoch, false };
     s_st.last_cmd = cmd;
+    s_st.last_cmd_red = false;
+    ppm_drone = PPM_S_Drone;
+    ppm_cam = PPM_S_Cam;
     portEXIT_CRITICAL(&s_mux);
-    if (cmd == CMD_SW_DRONE) xQueueReset(s_cmd_q);
-    if (!s_ppm_only && xQueueSend(switching ? s_switch_q : s_cmd_q, &item, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "Antrean LoRa penuh: %s tidak terkirim; PPM tidak menunggu LoRa", cmd_name(cmd));
+
+    if (cmd == CMD_SW_DRONE || reset_cmd) xQueueReset(s_cmd_q);
+    if (!s_ppm_only && xQueueSend((switching || reset_cmd) ? s_switch_q : s_cmd_q, &item, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Antrean LoRa penuh: %s tidak terkirim; PPM tidak menunggu LoRa", cmd_name(cmd, false));
         if (!switching) return;
     }
 
     buzzer_event_t bunyi = BUZZER_EVENT_CMD;
     if (cmd == CMD_SW_DRONE) bunyi = BUZZER_EVENT_SWITCH_DRONE;
     else if (cmd == CMD_SW_CAM) bunyi = BUZZER_EVENT_SWITCH_CAM;
+    else if (reset_cmd) bunyi = BUZZER_EVENT_RESET_PRS;
+    else if (drop_all_cmd) bunyi = BUZZER_EVENT_DROP_ALL;
     (void)xQueueSend(s_buzzer_q, &bunyi, 0);
     if (cmd == CMD_SW_CAM || cmd == CMD_SW_DRONE) {
         ESP_LOGI(TAG, "PPM: drone=%u us, kamera=%u us",
-                 (unsigned)PPM_S_Drone, (unsigned)PPM_S_Cam);
+                 (unsigned)ppm_drone, (unsigned)ppm_cam);
     }
+}
+
+static void gesture_emit_batch(uint8_t base_cmd, uint8_t count)
+{
+    if ((base_cmd != CMD_MAIN1 && base_cmd != CMD_MAIN2) || count == 0 || count > PEDAL_MAX_ORDER) return;
+    if (s_ppm_only) return;
+
+    if (count == 1) {
+        gesture_emit_cmd(base_cmd);
+        return;
+    }
+
+    bool is_red = (base_cmd == CMD_MAIN2);
+    uint8_t cmd = (uint8_t)(CMD_BATCH_2 + (count - 2));
+    command_item_t item;
+
+    portENTER_CRITICAL(&s_mux);
+    item.cmd = cmd;
+    item.target = s_active_id;
+    item.epoch = s_selection_epoch;
+    item.is_red = is_red;
+    s_st.last_cmd = cmd;
+    s_st.last_cmd_red = is_red;
+    portEXIT_CRITICAL(&s_mux);
+
+    if (xQueueSend(s_cmd_q, &item, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Antrean LoRa penuh: %s tidak terkirim", cmd_name(cmd, is_red));
+        return;
+    }
+
+    ESP_LOGI(TAG, "PESAN BATCH 1 PAKET: %s x%u", is_red ? "MERAH" : "HIJAU", (unsigned)count);
+    buzzer_event_t bunyi = (buzzer_event_t)(BUZZER_EVENT_BATCH_1 + (count - 1));
+    (void)xQueueSend(s_buzzer_q, &bunyi, 0);
+}
+
+static void gesture_emit(uint8_t mask, uint8_t n)
+{
+    uint8_t cmd = CMD_NONE;
+    if (mask == 0x02 && n == 1) cmd = CMD_MAIN1;
+    else if (mask == 0x01 && n == 1) cmd = CMD_MAIN2;
+    else if (mask == 0x02 && n == 2) cmd = CMD_OPT1;
+    else if (mask == 0x01 && n == 2) cmd = CMD_OPT2;
+    else if (mask == 0x03 && n == 2) cmd = CMD_SW_DRONE;
+    else if (mask == 0x03 && n == 1) cmd = CMD_SW_CAM;
+    else if (mask == 0x03 && n == 3) cmd = CMD_RESET_PRS;
+
+    gesture_emit_cmd(cmd);
+}
+
+static bool check_hold_tap_order(const gesture_t *g, uint8_t anchor, uint8_t *count_out)
+{
+    uint8_t other = (uint8_t)(1u - anchor);
+    if (g->taps[anchor] != 1 || g->rel_taps[anchor] != 1) return false;
+    if (g->taps[other] == 0 || g->taps[other] > PEDAL_MAX_ORDER ||
+        g->rel_taps[other] != g->taps[other]) return false;
+
+    uint32_t a_press = g->pressed_ms[anchor][0];
+    uint32_t a_rel   = g->released_ms[anchor][0];
+
+    for (uint8_t i = 0; i < g->taps[other]; ++i) {
+        if ((int32_t)(g->pressed_ms[other][i] - a_press) < 0 ||
+            (int32_t)(a_rel - g->released_ms[other][i]) < 0) {
+            return false;
+        }
+    }
+
+    if (g->taps[other] == 1) {
+        uint32_t press_gap = g->pressed_ms[other][0] - a_press;
+        uint32_t rel_gap   = a_rel - g->released_ms[other][0];
+        if (press_gap <= PEDAL_CHORD_MS && rel_gap <= PEDAL_HOLD_REL_MS) {
+            return false;
+        }
+    }
+
+    *count_out = g->taps[other];
+    return true;
 }
 
 static void gesture_finish(gesture_t *g)
@@ -390,6 +522,8 @@ static void gesture_finish(gesture_t *g)
     uint8_t right = g->taps[1];
     uint8_t mask = 0;
     uint8_t count = 0;
+    uint8_t batch_cmd = CMD_NONE;
+    uint8_t batch_count = 0;
 
     if (!g->invalid && left != 0 && right == 0 && g->raw_seen_mask == 0x01) {
         mask = 0x01;
@@ -397,6 +531,12 @@ static void gesture_finish(gesture_t *g)
     } else if (!g->invalid && left == 0 && right != 0 && g->raw_seen_mask == 0x02) {
         mask = 0x02;
         count = right;
+    } else if (!g->invalid && check_hold_tap_order(g, 1, &batch_count)) {
+        /* Tahan Kanan (Hijau) + klik Kiri N kali */
+        batch_cmd = CMD_MAIN1;
+    } else if (!g->invalid && check_hold_tap_order(g, 0, &batch_count)) {
+        /* Tahan Kiri (Merah) + klik Kanan N kali */
+        batch_cmd = CMD_MAIN2;
     } else if (!g->invalid && left == right && left != 0) {
         bool paired = true;
         for (uint8_t i = 0; i < left; i++) {
@@ -412,20 +552,27 @@ static void gesture_finish(gesture_t *g)
         }
     }
 
-    if (mask != 0) {
+    if (batch_cmd != CMD_NONE) {
+        gesture_emit_batch(batch_cmd, batch_count);
+    } else if (mask != 0) {
         gesture_emit(mask, count);
     } else {
 #if PEDAL_LOG_REJECTED
-        ESP_LOGW(TAG, "Gesture diabaikan: kiri=%u kanan=%u raw=0x%02X",
-                 (unsigned)left, (unsigned)right, (unsigned)g->raw_seen_mask);
+        if (!g->hold_fired) {
+            ESP_LOGW(TAG, "Gesture diabaikan: kiri=%u kanan=%u raw=0x%02X",
+                     (unsigned)left, (unsigned)right, (unsigned)g->raw_seen_mask);
+        }
 #endif
     }
 
     g->collecting = false;
     g->fully_released = false;
     g->invalid = false;
+    g->hold_fired = false;
     g->taps[0] = 0;
     g->taps[1] = 0;
+    g->rel_taps[0] = 0;
+    g->rel_taps[1] = 0;
     g->raw_seen_mask = 0;
 }
 
@@ -458,20 +605,44 @@ static void gesture_step(gesture_t *g, uint32_t now, const bool raw[2])
             if (!g->collecting) {
                 g->collecting = true;
                 g->invalid = false;
+                g->hold_fired = false;
                 g->taps[0] = 0;
                 g->taps[1] = 0;
+                g->rel_taps[0] = 0;
+                g->rel_taps[1] = 0;
                 g->raw_seen_mask = 0;
             }
             g->fully_released = false;
             g->raw_seen_mask |= (uint8_t)(1u << i);
-            if (g->taps[i] < 2) {
+            if (g->taps[i] < PEDAL_MAX_ORDER) {
                 g->pressed_ms[i][g->taps[i]++] = now;
             } else {
                 g->invalid = true;
             }
-        } else if (g->collecting && !g->down[0] && !g->down[1]) {
-            g->fully_released = true;
-            g->last_release_ms = now;
+        } else {
+            if (g->collecting && g->rel_taps[i] < g->taps[i] && g->rel_taps[i] < PEDAL_MAX_ORDER) {
+                g->released_ms[i][g->rel_taps[i]++] = now;
+            }
+            if (g->collecting && !g->down[0] && !g->down[1]) {
+                g->fully_released = true;
+                g->last_release_ms = now;
+            }
+        }
+    }
+
+    if (g->collecting && !g->fully_released && !g->hold_fired && !g->invalid) {
+        if (g->down[0] && !g->down[1] && g->taps[0] == 1 && g->taps[1] == 0 &&
+            g->raw_seen_mask == 0x01 &&
+            (uint32_t)(now - g->pressed_ms[0][0]) >= PEDAL_HOLD_MS) {
+            g->hold_fired = true;
+            g->invalid = true;
+            gesture_emit_cmd(CMD_DROP_ALL2);
+        } else if (g->down[1] && !g->down[0] && g->taps[1] == 1 && g->taps[0] == 0 &&
+                   g->raw_seen_mask == 0x02 &&
+                   (uint32_t)(now - g->pressed_ms[1][0]) >= PEDAL_HOLD_MS) {
+            g->hold_fired = true;
+            g->invalid = true;
+            gesture_emit_cmd(CMD_DROP_ALL1);
         }
     }
 }
@@ -499,16 +670,17 @@ static void pedal_task(void *arg)
 static lora_t           *s_radio;
 static int64_t           s_last_tx_us;
 static uint8_t           s_burst_cmd, s_burst_left, s_zero_left = CMD_ZERO_CYCLES;
+static bool              s_burst_red;
 static bool              s_cmd_logged;
-static uint8_t s_cmd_seq;
-static uint32_t s_burst_epoch;
+static uint8_t           s_cmd_seq;
+static uint32_t          s_burst_epoch;
 static uint32_t          s_tx_ok_count;
 static uint32_t          s_tx_error_count;
 static uint32_t          s_tx_error_logged_ms;
 static bool              s_tx_error_active;
 static bool              s_tx_error_notified;
 
-static uint8_t cmd_next(uint8_t *target, uint8_t *seq)
+static uint8_t cmd_next(uint8_t *target, uint8_t *seq, bool *is_red)
 {
     uint32_t epoch;
     portENTER_CRITICAL(&s_mux);
@@ -516,12 +688,15 @@ static uint8_t cmd_next(uint8_t *target, uint8_t *seq)
     epoch = s_selection_epoch;
     portEXIT_CRITICAL(&s_mux);
     *seq = s_cmd_seq;
+    *is_red = false;
+
     if (s_burst_epoch != epoch) {
         s_burst_left = 0;
         s_zero_left = 0;
     }
     if (s_burst_left > 0) {
         if (--s_burst_left == 0) s_zero_left = CMD_ZERO_CYCLES;
+        *is_red = s_burst_red;
         return s_burst_cmd;
     }
     if (s_zero_left > 0) {
@@ -533,10 +708,12 @@ static uint8_t cmd_next(uint8_t *target, uint8_t *seq)
            xQueueReceive(s_cmd_q, &ev, 0) == pdTRUE) {
         if (ev.epoch != epoch || ev.target != *target) continue;
         s_burst_cmd = ev.cmd;
+        s_burst_red = ev.is_red;
         s_burst_epoch = epoch;
         s_cmd_logged = false;
         s_burst_left = CMD_BURST_CYCLES - 1;
         *seq = ++s_cmd_seq;
+        *is_red = ev.is_red;
         return ev.cmd;
     }
     return CMD_NONE;
@@ -545,13 +722,32 @@ static uint8_t cmd_next(uint8_t *target, uint8_t *seq)
 static void ring_broadcast(void)
 {
     uint8_t target, seq;
-    uint8_t cmd = cmd_next(&target, &seq);
-    if (RING_DIAG_ONLY) cmd = CMD_NONE;
-    const uint8_t pkt[PKT_LEN] = { s_node_id, (uint8_t)((cmd << 4) | target), seq };
+    bool is_red = false;
+    uint8_t cmd = cmd_next(&target, &seq, &is_red);
+    if (RING_DIAG_ONLY) {
+        cmd = CMD_NONE;
+        is_red = false;
+    }
+    uint8_t low = (cmd >= CMD_BATCH_2 && cmd <= CMD_BATCH_6)
+                  ? (uint8_t)((target & 0x03u) | (is_red ? 0x04u : 0x00u))
+                  : target;
+    const uint8_t pkt[PKT_LEN] = { s_node_id, (uint8_t)((cmd << 4) | low), seq };
+
+    /* Guard delay sebelum arming flag balasan agar paket telat dari round sebelumnya tidak memicu double-TX */
+    if (RING_GUARD_MS) vTaskDelay(pdMS_TO_TICKS(RING_GUARD_MS) + 1);
+
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    portENTER_CRITICAL(&s_mux);
+    s_awaiting_reply = true;
+    portEXIT_CRITICAL(&s_mux);
 
     int64_t t = esp_timer_get_time();
-    esp_err_t err = ring_send(s_radio, pkt, PKT_LEN);
+    esp_err_t err = ring_send_now(s_radio, pkt, PKT_LEN);
     if (err != ESP_OK) {
+        portENTER_CRITICAL(&s_mux);
+        s_awaiting_reply = false;
+        portEXIT_CRITICAL(&s_mux);
+
         s_tx_error_count++;
         uint32_t now_ms = (uint32_t)(t / 1000);
         if (s_tx_error_count == 1 || (uint32_t)(now_ms - s_tx_error_logged_ms) >= MAIN_TX_ERROR_LOG_MS) {
@@ -569,7 +765,7 @@ static void ring_broadcast(void)
         }
         s_tx_error_active = false;
         if (cmd != CMD_NONE && !s_cmd_logged) {
-            ESP_LOGI(TAG, "CMD 0x%02X terkirim: %s", (unsigned)cmd, cmd_name(cmd));
+            ESP_LOGI(TAG, "CMD 0x%02X terkirim: %s", (unsigned)cmd, cmd_name(cmd, is_red));
             s_cmd_logged = true;
         }
     }
@@ -594,11 +790,15 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         return;
     }
 
+    bool accepted_pantry = false;
+    bool accepted_drone = false;
+    bool notify_ring = false;
+
     portENTER_CRITICAL(&s_mux);
     switch (id) {
     case NODE_PANTRY:
         if (((b2 >> 5) & 3u) != s_active_id) { portEXIT_CRITICAL(&s_mux); return; }
-        diag_accept(NODE_PANTRY);
+        accepted_pantry = true;
         s_st.red = b1 >> 4;
         s_st.green = b1 & 0x0F;
         s_st.pantry_land = (b2 >> 4) & 1u;
@@ -617,33 +817,34 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
             portEXIT_CRITICAL(&s_mux);
             return;
         }
-        diag_accept(NODE_DRONE);
+        accepted_drone = true;
         s_st.drone = (b1 >> 4) & 3u;
         s_st.payload = (uint16_t)(((b1 & 0x0F) << 8) | b2);
         s_st.drone_seen = true;
         link_note_reply_locked(rx_ms);
+        if (s_awaiting_reply) {
+            s_awaiting_reply = false;
+            notify_ring = true;
+        }
         break;
     default:
         break;
     }
     portEXIT_CRITICAL(&s_mux);
 
-    if (id != NODE_DRONE) {
-        return;
+    if (accepted_pantry) diag_accept(NODE_PANTRY);
+    if (accepted_drone)  diag_accept(NODE_DRONE);
+
+    if (notify_ring && s_ring_task) {
+        xTaskNotifyGive(s_ring_task);
     }
-
-    if (s_ring_task) xTaskNotifyGive(s_ring_task);
 }
-
-
 
 static void ring_task(void *arg)
 {
     (void)arg;
 
     for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, 0);
-
         ring_broadcast();
 
         if (ulTaskNotifyTake(
@@ -652,6 +853,7 @@ static void ring_task(void *arg)
             ) == 0) {
 
             portENTER_CRITICAL(&s_mux);
+            s_awaiting_reply = false;
             s_st.timeouts++;
             portEXIT_CRITICAL(&s_mux);
 
@@ -667,13 +869,13 @@ static esp_err_t radio_init(void)
     lora_config_t cfg = LORA_CONFIG_DEFAULT(PIN_LORA_MOSI, PIN_LORA_MISO, PIN_LORA_SCK,
                                             PIN_LORA_NSS, PIN_LORA_RST, PIN_LORA_DIO0);
     cfg.frequency_hz = LORA_FREQ_HZ;
-    cfg.sf = LORA_SF6;
-    cfg.bw = LORA_BW_500K;
+    cfg.sf = LORA_SF7;
+    cfg.bw = LORA_BW_250K;
     cfg.cr = LORA_CR_4_5;
-    cfg.preamble_len = 6;
+    cfg.preamble_len = 8;
     cfg.crc = true;
     cfg.keep_crc_error_packets = true; /* CRC rusak hanya dihitung, tidak diproses. */
-    cfg.header_mode = LORA_HEADER_IMPLICIT;
+    cfg.header_mode = LORA_HEADER_EXPLICIT;
     cfg.implicit_payload_len = PKT_LEN;
     cfg.ldro = LORA_LDRO_OFF;
     cfg.tx_power_mw = LORA_TX_POWER_MW;
@@ -761,7 +963,7 @@ static void display_task(void *arg)
         }
 
         oled_printf(0, 0, "DRONE:%X LINK:%s", (unsigned)s.drone, s.link_ok ? "OK" : "LOST");
-        oled_printf(0, 1, "CMD:%s", cmd_name(s.last_cmd));
+        oled_printf(0, 1, "CMD:%s", cmd_name(s.last_cmd, s.last_cmd_red));
         oled_printf(0, 2, "----- DATA PRS -----");
         if (s.pantry_seen && s.link_ok) oled_printf(0, 3, "PANTRY R:%X G:%X L:%X", (unsigned)s.red, (unsigned)s.green, (unsigned)s.pantry_land);
         else oled_printf(0, 3, "PANTRY R:- G:- L:-");
@@ -773,7 +975,6 @@ static void display_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
-
 
 static inline int ppmClamp(int v) {
     if (v < 1000) return 1000;
@@ -867,7 +1068,7 @@ void app_main(void)
     esp_log_level_set("lora", ESP_LOG_WARN);
     esp_log_level_set("oled", ESP_LOG_WARN);
 
-    s_cmd_q = xQueueCreate(4, sizeof(command_item_t));
+    s_cmd_q = xQueueCreate(CMD_QUEUE_SIZE, sizeof(command_item_t));
     s_switch_q = xQueueCreate(8, sizeof(command_item_t));
     s_buzzer_q = xQueueCreate(8, sizeof(buzzer_event_t));
     configASSERT(s_cmd_q && s_switch_q && s_buzzer_q);
@@ -896,7 +1097,7 @@ void app_main(void)
     if (!s_ppm_only) {
         configASSERT(xTaskCreate(display_task, "display", 3072, NULL, 2, NULL) == pdPASS);
         configASSERT(xTaskCreate(ring_task, "ring", 3072, NULL, 10, &s_ring_task) == pdPASS);
-        ESP_LOGI(TAG, "SIAP: Main V5-RING-DIAG, Node 1, ring 1->2->5->1, LoRa=%.0f mW", (double)LORA_TX_POWER_MW);
+        ESP_LOGI(TAG, "SIAP: Main V5.5-RING-STABLE, Node 1, ring 1->2->5->1, SF7 BW250K %.0f mW", (double)LORA_TX_POWER_MW);
     } else {
         oled_clear();
         oled_printf(0, 0, "MAIN CONTROL");
