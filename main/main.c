@@ -198,8 +198,8 @@ enum {
     CMD_NONE      = 0x0,
     CMD_MAIN1     = 0x1,
     CMD_MAIN2     = 0x2,
-    CMD_OPT1      = 0x3,
-    CMD_OPT2      = 0x4,
+    CMD_PICK_ALL_RED      = 0x3,
+    CMD_PICK_ALL_GREEN      = 0x4,
     CMD_SW_DRONE  = 0x5,
     CMD_SW_CAM    = 0x6,
     CMD_RESET_PRS = 0x7,
@@ -217,8 +217,8 @@ static const char *cmd_name(uint8_t c, bool is_red)
     switch (c) {
     case CMD_MAIN1:     return "PICK/DROP G/BALL";
     case CMD_MAIN2:     return "PICK/DROP R/CUBE";
-    case CMD_OPT1:      return "PICK ONE BALL";
-    case CMD_OPT2:      return "PICK ONE CUBE";
+    case CMD_PICK_ALL_RED: return "PICK ALL RED";
+    case CMD_PICK_ALL_GREEN: return "PICK ALL GREEN";
     case CMD_SW_DRONE:  return "SWITCH DRONE";
     case CMD_SW_CAM:    return "SWITCH CAM";
     case CMD_RESET_PRS: return "RESET PRS";
@@ -433,6 +433,8 @@ static void gesture_emit_cmd(uint8_t cmd)
     else if (cmd == CMD_SW_CAM) bunyi = BUZZER_EVENT_SWITCH_CAM;
     else if (reset_cmd) bunyi = BUZZER_EVENT_RESET_PRS;
     else if (drop_all_cmd) bunyi = BUZZER_EVENT_DROP_ALL;
+    else if (cmd == CMD_PICK_ALL_RED || cmd == CMD_PICK_ALL_GREEN)
+        bunyi = BUZZER_EVENT_BATCH_6; /* 6 beep: permintaan, bukan ACK fisik. */
     (void)xQueueSend(s_buzzer_q, &bunyi, 0);
     if (cmd == CMD_SW_CAM || cmd == CMD_SW_DRONE) {
         ESP_LOGI(TAG, "PPM: drone=%u us, kamera=%u us",
@@ -478,8 +480,8 @@ static void gesture_emit(uint8_t mask, uint8_t n)
     uint8_t cmd = CMD_NONE;
     if (mask == 0x02 && n == 1) cmd = CMD_MAIN1;
     else if (mask == 0x01 && n == 1) cmd = CMD_MAIN2;
-    else if (mask == 0x02 && n == 2) cmd = CMD_OPT1;
-    else if (mask == 0x01 && n == 2) cmd = CMD_OPT2;
+    else if (mask == 0x02 && n == 2) cmd = CMD_PICK_ALL_RED;
+    else if (mask == 0x01 && n == 2) cmd = CMD_PICK_ALL_GREEN;
     else if (mask == 0x03 && n == 2) cmd = CMD_SW_DRONE;
     else if (mask == 0x03 && n == 1) cmd = CMD_SW_CAM;
     else if (mask == 0x03 && n == 3) cmd = CMD_RESET_PRS;
@@ -1097,7 +1099,7 @@ void app_main(void)
     if (!s_ppm_only) {
         configASSERT(xTaskCreate(display_task, "display", 3072, NULL, 2, NULL) == pdPASS);
         configASSERT(xTaskCreate(ring_task, "ring", 3072, NULL, 10, &s_ring_task) == pdPASS);
-        ESP_LOGI(TAG, "SIAP: Main V5.5-RING-STABLE, Node 1, ring 1->2->5->1, SF7 BW250K %.0f mW", (double)LORA_TX_POWER_MW);
+        ESP_LOGI(TAG, "SIAP: Main V5.6-PICK-ALL, Node 1, ring 1->2->5->1, SF7 BW250K %.0f mW", (double)LORA_TX_POWER_MW);
     } else {
         oled_clear();
         oled_printf(0, 0, "MAIN CONTROL");
