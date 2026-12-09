@@ -480,8 +480,8 @@ static void gesture_emit(uint8_t mask, uint8_t n)
     uint8_t cmd = CMD_NONE;
     if (mask == 0x02 && n == 1) cmd = CMD_MAIN1;
     else if (mask == 0x01 && n == 1) cmd = CMD_MAIN2;
-    else if (mask == 0x02 && n == 2) cmd = CMD_PICK_ALL_RED;
-    else if (mask == 0x01 && n == 2) cmd = CMD_PICK_ALL_GREEN;
+    else if (mask == 0x01 && n == 2) cmd = CMD_PICK_ALL_RED;
+    else if (mask == 0x02 && n == 2) cmd = CMD_PICK_ALL_GREEN;
     else if (mask == 0x03 && n == 2) cmd = CMD_SW_DRONE;
     else if (mask == 0x03 && n == 1) cmd = CMD_SW_CAM;
     else if (mask == 0x03 && n == 3) cmd = CMD_RESET_PRS;
