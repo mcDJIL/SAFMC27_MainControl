@@ -154,7 +154,7 @@ static bool s_ppm_only;
 #define BUZZER_RESET_MS    250
 
 #define LORA_FREQ_HZ       433000000
-#define LORA_TX_POWER_MW   50.0f
+#define LORA_TX_POWER_MW   9.0f
 
 #define PEDAL_POLL_MS      5
 #define PEDAL_DEBOUNCE_N   3
